@@ -7,7 +7,7 @@ kind: Deployment
 metadata:
   name: claimdesk
 spec:
-  replicas: 1                # TODO (2 of 3): we want 2 copies, so one can fail while the other serves
+  replicas: 2              # TODO (2 of 3): we want 2 copies, so one can fail while the other serves
   selector:
     matchLabels:
       app: claimdesk         # manage the pods that carry this label
