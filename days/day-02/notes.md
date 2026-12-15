@@ -2,70 +2,288 @@
 
 ## 1. Objective
 
-The objective of Day 1 was to optimize the ClaimDesk Docker image, push it to AWS ECR, deploy the application on AWS EKS, and understand Kubernetes self-healing and temporary database storage.
+The objective of this practical was to optimize the ClaimDesk Docker image, push it to AWS ECR, deploy it on AWS EKS, test the application, and understand Kubernetes self-healing and database storage behavior.
 
 ## 2. Environment
 
-| Component | Details |
+| Component | Configuration |
 |---|---|
-| Cloud Provider | AWS |
+| Cloud provider | AWS |
 | Region | ap-south-1 |
-| EKS Cluster | vilas-cluster |
-| Node Group | vilas-nodegroup |
-| ECR Repository | dev/claimdesk |
+| AWS account | ************ |
+| EKS cluster | vilas-cluster |
+| EKS node group | vilas-nodegroup |
+| ECR repository | dev/claimdesk |
 | Application | ClaimDesk |
 | Database | PostgreSQL 16 |
+| Application replicas | 2 |
 
 ## 3. Docker Image Optimization
 
-I created a multi-stage Dockerfile using Python 3.12 slim.
+The original Docker image was approximately 1.75 GB. I optimized it using a multi-stage Docker build with Python 3.12 slim.
 
-The Dockerfile includes:
-- Multi-stage build to reduce image size.
-- Non-root user (`appuser`) for security.
-- Health check for application monitoring.
-- Production application startup using Uvicorn.
+### Dockerfile
+
+```dockerfile
+# Stage 1: Build dependencies
+FROM python:3.12-slim AS build
+
+WORKDIR /app
+
+COPY requirements.txt .
+
+RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+
+
+# Stage 2: Production image
+FROM python:3.12-slim
+
+WORKDIR /app
+
+COPY --from=build /install /usr/local
+
+COPY app ./app
+COPY scripts ./scripts
+
+RUN useradd --create-home appuser
+
+USER appuser
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=3s CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)" || exit 1
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+```
 
 ### Image size comparison
 
 | Image | Size |
 |---|---:|
-| Original image (`claimdesk:before`) | 1.75 GB |
-| Optimized image (`claimdesk:day1`) | 252 MB |
+| Original (`claimdesk:before`) | 1.75 GB |
+| Optimized (`claimdesk:day1`) | 252 MB |
 | Approximate reduction | 85.6% |
 
-I verified the non-root user using:
+I verified the container user:
 
-`docker run --rm claimdesk:day1 whoami`
+```bash
+docker run --rm claimdesk:day1 whoami
+```
 
-Output: `appuser`
+Output:
 
-## 4. AWS ECR Push
+```text
+appuser
+```
 
-I tagged and pushed the optimized image to AWS ECR.
+This confirmed that the application runs as a non-root user.
 
-Image:
+## 4. Docker Ignore Configuration
 
-`218558211483.dkr.ecr.ap-south-1.amazonaws.com/dev/claimdesk:day1`
+I created `.dockerignore` to exclude unnecessary files from the Docker build context.
 
-The image was successfully pushed to the ECR repository.
+```text
+.git
+tests/
+k8s/
+__pycache__/
+*.pyc
+```
 
-## 5. Kubernetes Deployment
+## 5. Design Decisions
 
-I configured the Kubernetes manifests:
-- `config.yaml`
-- `postgres.yaml`
-- `app.yaml`
+| Decision | Reason |
+|---|---|
+| Python slim instead of Alpine | Slim provides a Debian-based environment with generally better compatibility for Python packages and their dependencies. |
+| Multi-stage Docker build | Keeps the final image focused on runtime dependencies and application files. |
+| Copy requirements first | Allows Docker to reuse the dependency installation layer when application source code changes but requirements remain the same. |
+| Non-root user | Reduces the security risk of running the application with root privileges. |
+| Health check | Provides a way to check whether the application health endpoint is responding. |
+| ClusterIP Service | Keeps the application Service internal to the Kubernetes cluster. |
+| Port-forward | Allows local testing of the internal Service without exposing it publicly. |
 
-The ClaimDesk Deployment was configured with two replicas.
+## 6. Push Image to AWS ECR
 
-I deployed the application and PostgreSQL using:
+I used Amazon Elastic Container Registry (ECR) to store the optimized Docker image.
 
-`kubectl apply -f k8s/config.yaml -f k8s/postgres.yaml`
+Repository:
 
-`kubectl apply -f k8s/app.yaml`
+```text
+************.dkr.ecr.ap-south-1.amazonaws.com/dev/claimdesk
+```
 
-### Final Pod status
+Image tag:
+
+```text
+************.dkr.ecr.ap-south-1.amazonaws.com/dev/claimdesk:day1
+```
+
+The optimized image was successfully pushed to ECR with the `day1` tag.
+
+## 7. Kubernetes Deployment on AWS EKS
+
+I worked with these Kubernetes manifest files:
+
+- `config.yaml` – Application and database configuration.
+- `postgres.yaml` – PostgreSQL Deployment and Service.
+- `app.yaml` – ClaimDesk application Deployment and Service.
+
+I configured two application replicas and one PostgreSQL replica.
+
+### Deployment commands
+
+```bash
+kubectl apply -f k8s/config.yaml -f k8s/postgres.yaml
+
+kubectl apply -f k8s/app.yaml
+```
+
+I verified the deployments and services:
+
+```bash
+kubectl get deployments
+kubectl get services
+kubectl get pods
+```
+
+### Pending Pod troubleshooting
+
+Initially, some Pods remained Pending because of insufficient available Pod capacity on the EKS worker nodes.
+
+I investigated the scheduling issue and increased the EKS node group from three to four nodes. After the additional node became available, the Pods were scheduled successfully.
+
+Command used to inspect a Pending Pod:
+
+```bash
+kubectl describe pod <pending-pod-name>
+```
+
+**Evidence note:** The exact historical `kubectl describe pod` output was not saved in the available session records. Add the actual output or a screenshot if available. Do not present an estimated event message as captured output.
+
+## 8. Application Testing
+
+I accessed the internal ClaimDesk Service using port-forwarding:
+
+```bash
+kubectl port-forward svc/claimdesk 8080:80
+```
+
+I kept this command running in one terminal and used another terminal for testing.
+
+### Health endpoint
+
+```bash
+curl http://localhost:8080/health
+```
+
+Output:
+
+```json
+{"status":"ok"}
+```
+
+### Seed sample data
+
+I created and activated a Python virtual environment and installed `httpx`.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install httpx
+```
+
+I executed the seed script:
+
+```bash
+python scripts/seed.py http://localhost:8080
+```
+
+Four sample claims were successfully created:
+
+1. Priya Nair – Motor
+2. Arjun Mehta – Health
+3. Fatima Shaikh – Property
+4. Rahul Verma – Travel
+
+I verified the records:
+
+```bash
+curl http://localhost:8080/claims
+```
+
+The API returned all four claims.
+
+## 9. Kubernetes Self-Healing Experiments
+
+### Experiment 1: Delete a ClaimDesk Pod
+
+I checked the Pods:
+
+```bash
+kubectl get pods -o wide
+```
+
+I deleted one application Pod:
+
+```bash
+kubectl delete pod claimdesk-657b49fbbc-r475g
+```
+
+Kubernetes automatically created a replacement Pod.
+
+**Observation:** The Deployment maintained the desired number of two ClaimDesk replicas. This demonstrated Kubernetes self-healing.
+
+### Experiment 2: Delete the PostgreSQL Pod
+
+Before deletion, the `/claims` endpoint returned four records.
+
+I checked the original PostgreSQL Pod:
+
+```text
+postgres-5b8785d7fd-l4xrh
+```
+
+I deleted it:
+
+```bash
+kubectl delete pod postgres-5b8785d7fd-l4xrh
+```
+
+Kubernetes automatically created a replacement:
+
+```text
+postgres-5b8785d7fd-d4dng
+```
+
+The replacement Pod reached `1/1 Running` status.
+
+I checked the claims again:
+
+```bash
+curl http://localhost:8080/claims
+```
+
+Output:
+
+```json
+[]
+```
+
+**Observation:** The four claims were lost after PostgreSQL was recreated.
+
+The PostgreSQL Deployment used `emptyDir` storage. This storage is temporary and is associated with the lifetime of the Pod. When the original Pod was deleted, its temporary data was lost. The replacement Pod started with fresh storage.
+
+**Learning:** Kubernetes can recreate a deleted Pod, but it does not automatically restore data stored in temporary `emptyDir` storage. PersistentVolumes and PersistentVolumeClaims are needed for durable database storage.
+
+## 10. Final Verification
+
+I checked the final Pod status:
+
+```bash
+kubectl get pods -o wide
+```
+
+Final observed Pods:
 
 | Pod | Ready | Status |
 |---|---|---|
@@ -73,114 +291,53 @@ I deployed the application and PostgreSQL using:
 | claimdesk-657b49fbbc-xlbgh | 1/1 | Running |
 | postgres-5b8785d7fd-d4dng | 1/1 | Running |
 
-All three Pods were running successfully.
+I checked application health again:
 
-## 6. Application Testing
-
-I used Kubernetes port-forwarding to access the application:
-
-`kubectl port-forward svc/claimdesk 8080:80`
-
-### Health endpoint
-
-Command:
-
-`curl http://localhost:8080/health`
+```bash
+curl http://localhost:8080/health
+```
 
 Output:
 
-`{"status":"ok"}`
+```json
+{"status":"ok"}
+```
 
-### Claims endpoint
+All three Pods were running, and the application health endpoint was responding successfully.
 
-I executed the seed script and successfully inserted four sample claims.
+## 11. Issues and Fixes
 
-Before deleting PostgreSQL, `/claims` returned four records:
-1. Priya Nair – Motor
-2. Arjun Mehta – Health
-3. Fatima Shaikh – Property
-4. Rahul Verma – Travel
-
-## 7. Kubernetes Self-Healing Experiment
-
-I deleted one ClaimDesk Pod using:
-
-`kubectl delete pod claimdesk-657b49fbbc-r475g`
-
-Kubernetes automatically created a replacement Pod.
-
-This demonstrated that a Deployment maintains the required number of application replicas.
-
-The `kubectl get pods -o wide` command also showed the worker node on which each Pod was running.
-
-### PostgreSQL Pod Deletion Experiment
-
-Before deletion:
-- PostgreSQL Pod was running.
-- `/claims` returned four records.
-
-I deleted the PostgreSQL Pod:
-
-`kubectl delete pod postgres-5b8785d7fd-l4xrh`
-
-Kubernetes automatically created a replacement:
-
-`postgres-5b8785d7fd-d4dng`
-
-The replacement Pod reached `1/1 Running` status.
-
-After recreation, I executed:
-
-`curl http://localhost:8080/claims`
-
-Output:
-
-`[]`
-
-### Observation
-
-The claims disappeared because PostgreSQL was configured with `emptyDir` storage.
-
-When the original PostgreSQL Pod was deleted, its temporary storage was lost. The replacement Pod started with a fresh, empty storage directory.
-
-**Conclusion:** Kubernetes can recreate deleted Pods automatically, but temporary storage does not preserve database data across Pod replacement.
-
-## 8. Issues and Fixes
-
-| Issue | Solution |
+| Issue | Fix |
 |---|---|
-| Original Docker image was large | Used a multi-stage Docker build |
+| Original Docker image was large | Used a multi-stage build and Python slim image |
 | Python command unavailable | Used `python3` |
-| pip was unavailable | Installed Python pip |
-| System Python package installation issue | Created a virtual environment |
-| `httpx` package missing | Installed it inside the virtual environment |
-| Kubernetes Pods were Pending | Increased the EKS node group from 3 to 4 nodes |
+| pip unavailable | Installed Python pip |
+| System Python package installation restrictions | Created a virtual environment |
+| `httpx` missing | Installed it in the virtual environment |
+| Kubernetes Pods Pending | Increased EKS node group size from 3 to 4 |
 
-## 9. Improvements for the Future
+## 12. Future Improvements
 
-The following improvements can make the application more production-ready:
+1. Use Kubernetes Secrets for database credentials.
+2. Use PersistentVolumes and PersistentVolumeClaims for PostgreSQL data.
+3. Configure readiness and liveness probes.
+4. Add application and database monitoring and logging.
 
-1. **Kubernetes Secrets:** Store database credentials securely instead of exposing them in configuration files.
-2. **PersistentVolume and PersistentVolumeClaim:** Preserve PostgreSQL data even when its Pod is recreated.
-3. **Readiness and Liveness Probes:** Improve application health monitoring and traffic management.
-4. **Monitoring:** Add monitoring and logging for application and database health.
+## 13. Cleanup
 
-## 10. Key Learnings
+After completing testing:
 
-- How multi-stage Docker builds reduce image size.
-- Why applications should run as non-root users.
-- How to push Docker images to AWS ECR.
-- How to deploy applications using Kubernetes Deployments and Services.
-- How Kubernetes automatically replaces failed or deleted Pods.
-- How temporary storage behaves when a Pod is deleted.
-- Why persistent storage is important for databases.
+- Scale the EKS node group back from four nodes to the original three-node configuration, if three was the original desired size.
+- Stop the local port-forward process using `Ctrl+C`.
+- Deactivate the Python virtual environment using `deactivate`.
+- Keep the EKS cluster and EC2 management host unless instructed to delete them.
+- Do not commit `k8s/config.yaml` or expose database credentials in GitHub.
 
-## 11. Conclusion
+## 14. Conclusion
 
-I successfully completed the Day 1 ClaimDesk Docker and Kubernetes tasks.
+I successfully optimized the ClaimDesk Docker image from 1.75 GB to 252 MB, an approximate reduction of 85.6%. I pushed the optimized image to AWS ECR and deployed the application on AWS EKS with two ClaimDesk replicas and one PostgreSQL Pod.
 
-I optimized the Docker image from 1.75 GB to 252 MB, pushed it to AWS ECR, deployed the application on AWS EKS, and verified its health.
+I tested the application health endpoint and inserted four sample claims. I then deleted an application Pod and observed Kubernetes automatically recreate it. I also deleted the PostgreSQL Pod and observed its replacement. The claims disappeared because PostgreSQL used temporary `emptyDir` storage.
 
-I also tested Kubernetes self-healing by deleting an application Pod and the PostgreSQL Pod. Kubernetes recreated both Pods automatically. However, the PostgreSQL deletion experiment showed that data stored using `emptyDir` is lost when the Pod is replaced.
+This practical helped me understand Docker image optimization, AWS container deployment, Kubernetes Deployments and Services, Pod self-healing, and the importance of persistent database storage.
 
-This practical exercise helped me understand Docker optimization, AWS container deployment, Kubernetes self-healing, and database storage persistence.
